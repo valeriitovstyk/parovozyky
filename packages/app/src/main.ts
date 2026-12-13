@@ -3,10 +3,12 @@
 // classic renderer (F2) and the overlay of both (F3), input and the PC speaker.
 //
 // URL parameters: ?view=modern|classic|overlay, ?seed=N, ?test=1 (the time
-// does not run by itself: tests call window.__parovozyky.step(us)).
+// does not run by itself: tests call window.__parovozyky.step(us)),
+// ?birthday=1|0 (the greeting of 17 December on any day / never).
 import { createSim, SIM_VERSION, type Sim, type SimEvent } from '@parovozyky/sim';
 import { ModernRenderer, layoutFor, logicalToScreen, screenToLogical } from '@parovozyky/render';
 import { Beeper } from './audio';
+import { BirthdayGreeting, isBirthday } from './birthday';
 import { BrowserFileStore } from './files';
 import { Hud } from './hud';
 import { attachInput, ME_LEFTPRESSED, ME_LEFTRELEASED, ME_RIGHTPRESSED, ME_RIGHTRELEASED } from './input';
@@ -276,6 +278,7 @@ async function boot(): Promise<void> {
     }
     brandStatus.hidden = !(showClassic && fieldScreen && !sim.world.video.statusText && !sim.halted) || posterOn;
     if (show3d && m === 'modern') hud.update(sim);
+    birthday?.setAmbient(!birthday.open && (sc === 'loading' || sc === 'menu') && !sim.halted);
     const h = sim.halted;
     if (h && overlay.hidden) {
       beeper.silence();
@@ -309,6 +312,19 @@ async function boot(): Promise<void> {
     restart: newGame,
     exportReplay: () => (game ? game.replay.export(game.sim.now, SIM_VERSION) : ''),
   };
+
+  // 17 December: the greeting card; the game waits under it
+  const api = window.__parovozyky!;
+  const birthday = isBirthday(new Date(), params, TEST_MODE)
+    ? new BirthdayGreeting(() => {
+        api.paused = TEST_MODE;
+        beeper.start();
+      })
+    : null;
+  if (birthday) {
+    api.paused = true;
+    root.append(birthday.root);
+  }
 
   window.addEventListener('keydown', (e) => {
     if (e.code === 'F2') {
