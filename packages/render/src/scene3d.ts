@@ -13,6 +13,19 @@ import { GeometryBuilder, trs } from './merge';
 import { Nature, type Obstacle, groundMesh, prng } from './nature';
 import { addHouse, addTree } from './scenery';
 import { Animals, Smoke } from './life';
+import { type RouteIcon, arrowSignTexture, chevronTexture, hatchTexture, routeIconTexture, strip } from './overlays';
+import { type Route, switchBranches, trainRoute } from './routes';
+
+/**
+ * how switches show where they are set:
+ * - classic: a disk and a small lever (the first 3D version)
+ * - arrows: yellow chevrons along the branch that is on
+ * - sign: a round blue road sign with an arrow over the switch
+ * - colors (default): the branch that is on is green, the one that is off is closed (red and white)
+ * - combo: colors and sign together
+ */
+export type SwitchStyle = 'classic' | 'arrows' | 'sign' | 'colors' | 'combo';
+export const SWITCH_STYLES: SwitchStyle[] = ['classic', 'arrows', 'sign', 'colors', 'combo'];
 
 const STEEL_GAUGE = 3.6;
 const BALLAST_HALF = 9;
@@ -136,6 +149,29 @@ export class ModernRenderer {
   private readonly cursorGroup = new THREE.Group();
   /** logical pointer position: the switch/semaphore/entrance a click would act on is highlighted */
   pointer: { x: number; y: number } | null = null;
+  /** how switches show their position (presentation only) */
+  switchStyle: SwitchStyle = 'colors';
+  /** show the route of the train under the pointer */
+  showRoutes = true;
+  /** for tests: the train whose route is shown, or null; set `routeTrain` to pin one */
+  hoveredTrain: number | null = null;
+  routeTrain: number | null = null;
+  private readonly routeGroup = new THREE.Group();
+  private routeSig = '';
+  private readonly tex = {
+    routeChevrons: chevronTexture(),
+    switchChevrons: chevronTexture(),
+    hatch: hatchTexture(),
+    sign: arrowSignTexture(),
+    icons: new Map<RouteIcon, THREE.Texture>(),
+  };
+  private readonly overlayMats = {
+    routeBase: new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, color: 0xffffff, transparent: true, opacity: 0.8, depthWrite: false }),
+    routeChevrons: new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, color: 0xffffff, transparent: true, depthWrite: false, map: this.tex.routeChevrons }),
+    switchChevrons: new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, color: 0xffd000, transparent: true, depthWrite: false, map: this.tex.switchChevrons }),
+    on: new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, color: 0x2bff5a, transparent: true, opacity: 0.75, depthWrite: false }),
+    off: new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, color: 0xffffff, transparent: true, opacity: 0.9, depthWrite: false, map: this.tex.hatch }),
+  };
   private readonly highlight = new THREE.Mesh(
     new THREE.RingGeometry(7, 9.5, 24).rotateX(-Math.PI / 2),
     new THREE.MeshBasicMaterial({ color: 0xfff066, transparent: true, opacity: 0.9, depthTest: false }),
@@ -205,7 +241,7 @@ export class ModernRenderer {
     this.scene.add(this.blocked);
     this.highlight.renderOrder = 10;
     this.scene.add(this.highlight);
-    this.scene.add(this.gridLines, this.railGroup, this.objectGroup, this.signalGroup, this.trainGroup, this.fxGroup, this.cursorGroup);
+    this.scene.add(this.gridLines, this.railGroup, this.objectGroup, this.signalGroup, this.trainGroup, this.fxGroup, this.cursorGroup, this.routeGroup);
   }
 
   resize(width: number, height: number): void {
@@ -277,6 +313,10 @@ export class ModernRenderer {
     this.updateSignals(w);
     this.updateCursor(w);
     this.updateTrains(w, sim.now, nowMs);
+    this.updateRoute(w);
+    // chevrons crawl forward
+    this.tex.routeChevrons.offset.x = -((nowMs / 1000) * 1.6) % 1;
+    this.tex.switchChevrons.offset.x = -((nowMs / 1000) * 0.8) % 1;
     this.updateFx(nowMs);
     this.smoke.update(nowMs);
     this.animals.update(nowMs);
@@ -504,6 +544,7 @@ export class ModernRenderer {
     }
     for (const e of w.entrances) sig = (Math.imul(sig, 31) + e.waitingTrainsCount) | 0;
     sig = (Math.imul(sig, 31) + w.entranceCount) | 0;
+    sig = (Math.imul(sig, 31) + SWITCH_STYLES.indexOf(this.switchStyle)) | 0;
     if (sig === this.signalSig) return;
     this.signalSig = sig;
     disposeChildren(this.signalGroup);
@@ -522,18 +563,74 @@ export class ModernRenderer {
       lamps.add(LAMP, sm.isRed ? 0xff2a10 : 0x3a1410, trs(p.x, 24, p.z + 2));
       lamps.add(LAMP, sm.isRed ? 0x0f2a14 : 0x22ff44, trs(p.x, 18.6, p.z + 2));
     }
-    // switches: a disk and a lever pointing along the active branch
+    // switches: a disk (what a click toggles) and the marks of the chosen style
+    const style = this.switchStyle;
+    const strips = { chevrons: [] as THREE.BufferGeometry[], on: [] as THREE.BufferGeometry[], off: [] as THREE.BufferGeometry[] };
     for (let i = 0; i < w.nSwitches; ++i) {
       const sw = w.switches[i];
       const p = worldFromLogical(sw.x, sw.y);
       solid.add(DISK, 0xdddddd, trs(p.x, 0.8, p.z));
-      const entry = sw.entry.rail;
-      if (entry && entry.id > 1 && entry.id < 728) {
-        const mid = railPoint(entry, Math.floor(centerline(entry.type).length / 2));
-        const ang = Math.atan2(mid.x - p.x, mid.z - p.z);
-        solid.add(LEVER, 0xffd000, trs(p.x + Math.sin(ang) * 5, 2, p.z + Math.cos(ang) * 5, ang));
+      const br = switchBranches(w, sw);
+      if (style === 'classic') {
+        const entry = sw.entry.rail;
+        if (entry && entry.id > 1 && entry.id < 728) {
+          const mid = railPoint(entry, Math.floor(centerline(entry.type).length / 2));
+          const ang = Math.atan2(mid.x - p.x, mid.z - p.z);
+          solid.add(LEVER, 0xffd000, trs(p.x + Math.sin(ang) * 5, 2, p.z + Math.cos(ang) * 5, ang));
+        }
+        continue;
+      }
+      if (!br) continue;
+      const along = (b: typeof br.active, k0: number, k1: number) => {
+        const pts: THREE.Vector3[] = [];
+        for (let k = k0; k <= Math.min(k1, b.length - 1); ++k) pts.push(railPoint(b.rail, b.steps(k)));
+        return pts;
+      };
+      if (style === 'arrows') {
+        // from the trunk into the branch that is on
+        const t = br.trunk;
+        const pts: THREE.Vector3[] = [];
+        for (let k = 36; k >= 1; --k) pts.push(railPoint(t.rail, t.step === 0 ? k : t.step - k));
+        pts.push(...along(br.active, 0, 110));
+        strips.chevrons.push(strip(pts, 7.5, 3.3, 17));
+      }
+      if (style === 'colors' || style === 'combo') {
+        strips.on.push(strip(along(br.active, 0, 100), 6.5, 3.2, 1000));
+        // the cut-off part of the branch that is off (no steel there) and a barrier
+        const off = along(br.inactive, 0, 82);
+        strips.off.push(strip(off, 7, 1.25, 16));
+        const q = off[off.length - 1];
+        const q0 = off[Math.max(0, off.length - 4)];
+        const ang = Math.atan2(q.x - q0.x, q.z - q0.z);
+        for (const side of [-STEEL_GAUGE, STEEL_GAUGE]) solid.add(STOP_POST, 0x3a3a3a, trs(q.x + Math.cos(ang) * side, 4, q.z - Math.sin(ang) * side, ang));
+        solid.add(STOP_BEAM, 0xd8261c, trs(q.x, 8, q.z, ang));
+        solid.add(STOP_STRIPE, 0xffffff, trs(q.x - Math.sin(ang) * 0.9, 8, q.z - Math.cos(ang) * 0.9, ang));
+      }
+      if (style === 'sign' || style === 'combo') {
+        // a road sign on a post: the arrow points (on the screen) along the branch that is on
+        solid.add(MAST, 0xe8e8e8, trs(p.x, 10, p.z));
+        const j = railPoint(br.trunk.rail, br.trunk.step);
+        const a = railPoint(br.active.rail, br.active.steps(Math.min(110, br.active.length - 1)));
+        const lj = logicalFromWorld(j);
+        const la = logicalFromWorld(a);
+        const rot = Math.atan2(-(la.y - lj.y) * (480 / 350), la.x - lj.x);
+        const sign = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.tex.sign, rotation: rot, transparent: true }));
+        sign.scale.set(17, 17, 1);
+        sign.position.set(p.x, 26, p.z);
+        sign.renderOrder = 5;
+        this.signalGroup.add(sign);
       }
     }
+    const addStrips = (geos: THREE.BufferGeometry[], mat: THREE.Material, order: number) => {
+      if (!geos.length) return;
+      const m = new THREE.Mesh(mergeGeometries(geos, false)!, mat);
+      geos.forEach((g) => g.dispose());
+      m.renderOrder = order;
+      this.signalGroup.add(m);
+    };
+    addStrips(strips.off, this.overlayMats.off, 2);
+    addStrips(strips.on, this.overlayMats.on, 2);
+    addStrips(strips.chevrons, this.overlayMats.switchChevrons, 3);
     // dispatcher flags at entrances with waiting trains
     for (let i = 0; i < w.entranceCount; ++i) {
       const e = w.entrances[i];
@@ -687,6 +784,77 @@ export class ModernRenderer {
     this.chimneys.set(id, { x, z, t: nowMs });
   }
 
+  // ---- the route of the train under the pointer -----------------------------------
+
+  private pickTrain(w: World): number | null {
+    const p = this.pointer;
+    if (!p || !this.showRoutes || w.video.screen !== 'game' || w.video.dialog >= 0) return null;
+    const M = 3;
+    for (const t of w.trains) {
+      if (t.isFreeSlot) continue;
+      for (let i = 0; i < t.carriageCnt; ++i) {
+        const c = t.carriages[i];
+        if (!c.location.rail || c.location.rail.type === 6) continue;
+        const r = c.rect;
+        if (r.x1 > r.x2) continue;
+        if (p.x >= r.x1 - M && p.x <= r.x2 + M && p.y >= r.y1 - M && p.y <= r.y2 + M) return t.idx;
+      }
+    }
+    return null;
+  }
+
+  private updateRoute(w: World): void {
+    this.hoveredTrain = this.pickTrain(w);
+    const idx = this.routeTrain ?? this.hoveredTrain;
+    const route = idx === null || w.video.screen !== 'game' ? null : trainRoute(w, w.trains[idx]);
+    const sig = route
+      ? `${idx}|${route.end}|` + route.segments.map((s, i) => `${s.rail.id}:${i ? s.from : s.from >> 3}:${s.to}`).join(';')
+      : '';
+    if (sig === this.routeSig) return;
+    this.routeSig = sig;
+    disposeChildren(this.routeGroup);
+    if (!route || idx === null) return;
+    this.buildRoute(w, route, w.trains[idx].carriages[0].dstEntranceIdx);
+  }
+
+  private buildRoute(w: World, route: Route, dst: number): void {
+    const pts: THREE.Vector3[] = [];
+    for (const s of route.segments) {
+      if (s.rail.type === 6) continue;
+      const d = s.to >= s.from ? 1 : -1;
+      for (let k = s.from; ; k += d) {
+        pts.push(railPoint(s.rail, k));
+        if (k === s.to) break;
+      }
+    }
+    if (pts.length < 2) return;
+    const color = colorOf(w.entrances[dst]?.bgColor ?? 4);
+    this.overlayMats.routeBase.color.set(color);
+    const base = new THREE.Mesh(strip(pts, 8, 3.4, 1000), this.overlayMats.routeBase);
+    base.renderOrder = 6;
+    const chev = new THREE.Mesh(strip(pts, 6.5, 3.5, 15), this.overlayMats.routeChevrons);
+    chev.renderOrder = 7;
+    this.routeGroup.add(base, chev);
+    const icon: RouteIcon = route.end === 'exit' ? 'exit' : route.end === 'crash' ? 'crash' : route.end === 'loop' ? 'loop' : 'back';
+    let tex = this.tex.icons.get(icon);
+    if (!tex) {
+      tex = routeIconTexture(icon);
+      this.tex.icons.set(icon, tex);
+    }
+    const mark = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+    // the last point of the route inside the field (an exit is at the screen edge)
+    let end = pts[pts.length - 1];
+    for (let i = pts.length - 1; i >= 0; --i) {
+      const l = logicalFromWorld(pts[i]);
+      end = pts[i];
+      if (l.x >= 14 && l.x <= 626 && l.y >= 58 && l.y <= 326) break;
+    }
+    mark.scale.set(20, 20, 1);
+    mark.position.set(end.x, 16, end.z);
+    mark.renderOrder = 20;
+    this.routeGroup.add(mark);
+  }
+
   // ---- click target ------------------------------------------------------------
 
   /** the same rules as the game (findClosestSwitch / findClosestSemaphore / findClosestEntrance) */
@@ -796,6 +964,8 @@ function disposeTree(o: THREE.Object3D): void {
     if (m instanceof THREE.Mesh || m instanceof THREE.Points || m instanceof THREE.LineSegments) {
       m.geometry.dispose();
     }
+    // sprites share one geometry; their materials are made per sprite
+    if (m instanceof THREE.Sprite) m.material.dispose();
   });
 }
 

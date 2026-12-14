@@ -6,7 +6,7 @@
 // does not run by itself: tests call window.__parovozyky.step(us)),
 // ?birthday=1|0 (the greeting of 17 December on any day / never).
 import { createSim, SIM_VERSION, type Sim, type SimEvent } from '@parovozyky/sim';
-import { ModernRenderer, layoutFor, logicalToScreen, screenToLogical } from '@parovozyky/render';
+import { ModernRenderer, SWITCH_STYLES, type SwitchStyle, layoutFor, logicalToScreen, screenToLogical } from '@parovozyky/render';
 import { Beeper } from './audio';
 import { BirthdayGreeting, isBirthday } from './birthday';
 import { BrowserFileStore } from './files';
@@ -85,6 +85,8 @@ async function boot(): Promise<void> {
   let modern: ModernRenderer | null = null;
   try {
     modern = new ModernRenderer(gl, { shadows: settings.shadows });
+    const sw = params.get('switches');
+    if (sw && SWITCH_STYLES.includes(sw as SwitchStyle)) modern.switchStyle = sw as SwitchStyle;
   } catch (e) {
     console.warn('WebGL is not available, using the classic renderer', e);
   }
